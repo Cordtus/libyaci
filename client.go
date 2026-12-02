@@ -47,15 +47,6 @@ func Dial(ctx context.Context, address string, opts ...Option) (*Client, error) 
 	// all future RPCs after initialization succeeds.
 	clientCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 
-	// Fail fast on a misconfigured proto directory instead of surfacing the
-	// error later, only if a type happens to miss reflection.
-	if o.protoDir != "" {
-		if err := validateProtoDir(o.protoDir); err != nil {
-			cancel()
-			return nil, err
-		}
-	}
-
 	// Create a separate context for dial/init operations with optional timeout
 	var initCtx context.Context
 	var initCancel context.CancelFunc
@@ -90,27 +81,7 @@ func Dial(ctx context.Context, address string, opts ...Option) (*Client, error) 
 		return nil, fmt.Errorf("failed to build descriptor set: %w", err)
 	}
 
-	// Setup fallback registry. A configured proto directory is attached to a
-	// clone so per-client settings never mutate a shared or caller-owned
-	// registry.
-	var fallback *FallbackRegistry
-	switch {
-	case o.fallback != nil:
-		fallback = o.fallback
-	case o.useGlobalFallback:
-		fallback = GlobalFallback()
-	}
-
-	if o.protoDir != "" {
-		base := fallback
-		if base == nil {
-			base = NewFallbackRegistry()
-		}
-		fallback = base.clone()
-		fallback.SetProtoDir(NewProtoDir(o.protoDir))
-	}
-
-	resolver := newResolver(clientCtx, files, conn, o.maxRetries, fallback)
+	resolver := newResolver(clientCtx, files, conn, o.maxRetries)
 	catalog := newCatalog(files, advertisedServices, ChainInfo{
 		SDKVersion:        o.sdkVersion,
 		MinSDKVersion:     o.minSDKVersion,
@@ -238,14 +209,6 @@ func (c *Client) Conn() *grpc.ClientConn {
 // custom options; methods that depend on them will not be callable.
 func (c *Client) SkippedFiles() []string {
 	return append([]string(nil), c.skipped...)
-}
-
-// ProtoDir returns the configured local proto directory, or nil if none.
-func (c *Client) ProtoDir() *ProtoDir {
-	if c.resolver == nil {
-		return nil
-	}
-	return c.resolver.ProtoDir()
 }
 
 // Close closes the client connection.
@@ -460,17 +423,15 @@ type symbolFetch struct {
 
 // ResolverStats contains cache hit/miss statistics for the resolver.
 type ResolverStats struct {
-	CacheHits      uint64 // Types found in cache (no gRPC call)
-	CacheMisses    uint64 // Types that required gRPC fetch
-	FallbackHits   uint64 // Types found in fallback registry
-	FallbackMisses uint64 // Types not found anywhere
+	CacheHits   uint64 // Types found in cache (no gRPC call)
+	CacheMisses uint64 // Types that required gRPC fetch
+	NotFound    uint64 // Types not found anywhere
 }
 
 // Resolver provides thread-safe resolution of protobuf types using server reflection.
 // It implements protoregistry.MessageTypeResolver and protoregistry.ExtensionTypeResolver.
 type Resolver struct {
 	files      *protoregistry.Files
-	fallback   *FallbackRegistry // fallback for deprecated types not in server reflection
 	conn       *grpc.ClientConn
 	ctx        context.Context
 	inProgress map[string]*symbolFetch // tracks in-progress fetches
@@ -478,16 +439,14 @@ type Resolver struct {
 	mu         sync.RWMutex
 
 	// Cache statistics (atomic for lock-free reads)
-	cacheHits      uint64
-	cacheMisses    uint64
-	fallbackHits   uint64
-	fallbackMisses uint64
+	cacheHits   uint64
+	cacheMisses uint64
+	notFound    uint64
 }
 
-func newResolver(ctx context.Context, files *protoregistry.Files, conn *grpc.ClientConn, maxRetries uint, fallback *FallbackRegistry) *Resolver {
+func newResolver(ctx context.Context, files *protoregistry.Files, conn *grpc.ClientConn, maxRetries uint) *Resolver {
 	return &Resolver{
 		files:      files,
-		fallback:   fallback,
 		conn:       conn,
 		ctx:        ctx,
 		inProgress: make(map[string]*symbolFetch),
@@ -530,8 +489,7 @@ func (r *Resolver) FindMethodDescriptor(serviceName, methodName string) (protore
 
 // FindMessageByName finds a message type by its full name.
 // This method is called automatically when unmarshaling protobuf Any types.
-// It first checks the primary registry, then attempts server reflection,
-// and finally falls back to the fallback registry for deprecated types.
+// It first checks the primary registry, then attempts server reflection.
 func (r *Resolver) FindMessageByName(name protoreflect.FullName) (protoreflect.MessageType, error) {
 	// First, check if already registered
 	r.mu.Lock()
@@ -548,15 +506,18 @@ func (r *Resolver) FindMessageByName(name protoreflect.FullName) (protoreflect.M
 		// Wait for the in-progress fetch to complete
 		<-fetch.done
 		if fetch.err != nil {
-			// Try fallback before returning error
-			return r.tryFallback(name, fetch.err)
+			r.mu.Lock()
+			atomic.AddUint64(&r.notFound, 1)
+			r.mu.Unlock()
+			return nil, &TypeNotFoundError{TypeName: string(name), OriginalErr: fetch.err}
 		}
 		// Re-check after fetch completes (counted as cache hit since we didn't initiate fetch)
 		r.mu.Lock()
 		desc, err = r.files.FindDescriptorByName(name)
 		r.mu.Unlock()
 		if err != nil || desc == nil {
-			return r.tryFallback(name, fmt.Errorf("message %s not found after fetch: %w", name, err))
+			atomic.AddUint64(&r.notFound, 1)
+			return nil, &TypeNotFoundError{TypeName: string(name), OriginalErr: err}
 		}
 		atomic.AddUint64(&r.cacheHits, 1) // Found after another goroutine fetched it
 		return createMessageType(desc, name)
@@ -579,52 +540,23 @@ func (r *Resolver) FindMessageByName(name protoreflect.FullName) (protoreflect.M
 
 	if fetchErr != nil {
 		r.mu.Unlock()
-		// Try fallback before returning error
-		return r.tryFallback(name, fmt.Errorf("failed to fetch descriptor for %s: %w", name, fetchErr))
+		atomic.AddUint64(&r.notFound, 1)
+		return nil, &TypeNotFoundError{TypeName: string(name), OriginalErr: fetchErr}
 	}
 
 	desc, err = r.files.FindDescriptorByName(name)
 	r.mu.Unlock()
 
 	if err != nil || desc == nil {
-		return r.tryFallback(name, fmt.Errorf("message %s not found after fetch: %w", name, err))
+		atomic.AddUint64(&r.notFound, 1)
+		return nil, &TypeNotFoundError{TypeName: string(name), OriginalErr: err}
 	}
 
 	return createMessageType(desc, name)
 }
 
-// tryFallback attempts to find the message in the fallback registry.
-// Returns the message type if found, otherwise returns an error with helpful hints.
-func (r *Resolver) tryFallback(name protoreflect.FullName, originalErr error) (protoreflect.MessageType, error) {
-	if r.fallback == nil {
-		atomic.AddUint64(&r.fallbackMisses, 1)
-		return nil, &TypeNotFoundError{
-			TypeName:    string(name),
-			OriginalErr: originalErr,
-			Hint:        "no fallback registry configured; use WithProtoDir() to provide local proto definitions",
-		}
-	}
-
-	desc, err := r.fallback.FindDescriptorByNameContext(r.ctx, name)
-	if err != nil || desc == nil {
-		atomic.AddUint64(&r.fallbackMisses, 1)
-		hint := suggestProtoFile(string(name))
-		if r.fallback.ProtoDir() == nil {
-			hint = "no local proto directory configured; use WithProtoDir() or register the type with WithFallbackRegistry()"
-		}
-		return nil, &TypeNotFoundError{
-			TypeName:    string(name),
-			OriginalErr: originalErr,
-			Hint:        hint,
-		}
-	}
-
-	atomic.AddUint64(&r.fallbackHits, 1)
-	return createMessageType(desc, name)
-}
-
-// TypeNotFoundError provides detailed information when a type cannot be resolved
-// via server reflection or fallback registries.
+// TypeNotFoundError provides detailed information when a type cannot be
+// resolved via server reflection.
 type TypeNotFoundError struct {
 	TypeName    string // full proto type name that was not found
 	OriginalErr error  // underlying error from the resolution attempt
@@ -649,10 +581,9 @@ func (e *TypeNotFoundError) Unwrap() error {
 // This is useful for diagnosing performance issues with type resolution.
 func (r *Resolver) Stats() ResolverStats {
 	return ResolverStats{
-		CacheHits:      atomic.LoadUint64(&r.cacheHits),
-		CacheMisses:    atomic.LoadUint64(&r.cacheMisses),
-		FallbackHits:   atomic.LoadUint64(&r.fallbackHits),
-		FallbackMisses: atomic.LoadUint64(&r.fallbackMisses),
+		CacheHits:   atomic.LoadUint64(&r.cacheHits),
+		CacheMisses: atomic.LoadUint64(&r.cacheMisses),
+		NotFound:    atomic.LoadUint64(&r.notFound),
 	}
 }
 
@@ -660,8 +591,7 @@ func (r *Resolver) Stats() ResolverStats {
 func (r *Resolver) ResetStats() {
 	atomic.StoreUint64(&r.cacheHits, 0)
 	atomic.StoreUint64(&r.cacheMisses, 0)
-	atomic.StoreUint64(&r.fallbackHits, 0)
-	atomic.StoreUint64(&r.fallbackMisses, 0)
+	atomic.StoreUint64(&r.notFound, 0)
 }
 
 // doFetch performs the actual fetch without holding the lock
@@ -687,8 +617,8 @@ func (r *Resolver) FindMessageByURL(url string) (protoreflect.MessageType, error
 	return r.FindMessageByName(protoreflect.FullName(name))
 }
 
-// FindExtensionByName resolves a protobuf extension field by its full name.
-// It searches the reflected registry first, then the fallback registry.
+// FindExtensionByName resolves a protobuf extension field by its full name
+// from the reflected registry.
 func (r *Resolver) FindExtensionByName(name protoreflect.FullName) (protoreflect.ExtensionType, error) {
 	var found protoreflect.ExtensionDescriptor
 	r.forEachExtension(func(xd protoreflect.ExtensionDescriptor) bool {
@@ -705,8 +635,7 @@ func (r *Resolver) FindExtensionByName(name protoreflect.FullName) (protoreflect
 }
 
 // FindExtensionByNumber resolves an extension field by its containing message
-// and field number. It searches the reflected registry first, then the fallback
-// registry.
+// and field number from the reflected registry.
 func (r *Resolver) FindExtensionByNumber(containingType protoreflect.FullName, field protoreflect.FieldNumber) (protoreflect.ExtensionType, error) {
 	var found protoreflect.ExtensionDescriptor
 	r.forEachExtension(func(xd protoreflect.ExtensionDescriptor) bool {
@@ -722,8 +651,8 @@ func (r *Resolver) FindExtensionByNumber(containingType protoreflect.FullName, f
 	return dynamicpb.NewExtensionType(found), nil
 }
 
-// forEachExtension visits every extension field declared in the primary
-// registry, then the fallback registry, stopping early when fn returns true.
+// forEachExtension visits every extension field declared in the registry,
+// stopping early when fn returns true.
 // protoregistry.Files.FindDescriptorByName does not resolve extension fields,
 // so extensions must be walked explicitly.
 // ponytail: linear scan over all files; fine for typical descriptor sets,
@@ -759,11 +688,8 @@ func (r *Resolver) forEachExtension(fn func(protoreflect.ExtensionDescriptor) bo
 	}
 
 	r.mu.RLock()
-	done := scan(r.files)
+	scan(r.files)
 	r.mu.RUnlock()
-	if !done && r.fallback != nil {
-		scan(r.fallback.Files())
-	}
 }
 
 func scanExtensionList(exts protoreflect.ExtensionDescriptors, fn func(protoreflect.ExtensionDescriptor) bool) bool {
@@ -778,14 +704,6 @@ func scanExtensionList(exts protoreflect.ExtensionDescriptors, fn func(protorefl
 // Files returns the underlying file registry.
 func (r *Resolver) Files() *protoregistry.Files {
 	return r.files
-}
-
-// ProtoDir returns the configured local proto directory, or nil if none.
-func (r *Resolver) ProtoDir() *ProtoDir {
-	if r.fallback == nil {
-		return nil
-	}
-	return r.fallback.ProtoDir()
 }
 
 // processFileDescriptorsLocked processes file descriptors while holding the lock
@@ -877,32 +795,19 @@ func parseUTF8Error(errStr string) (string, string, bool) {
 func (r *Resolver) CreatePatchedResolver(messageType, fieldName string) (*Resolver, error) {
 	name := protoreflect.FullName(messageType)
 
-	// Locate the message descriptor. Prefer the primary (reflected) registry,
-	// then the fallback registry that carries deprecated/local types.
+	// Locate the message descriptor in the primary (reflected) registry.
 	r.mu.RLock()
-	primaryDesc, primaryErr := r.files.FindDescriptorByName(name)
+	desc, descErr := r.files.FindDescriptorByName(name)
 	r.mu.RUnlock()
 
-	var msgDesc protoreflect.MessageDescriptor
-	if primaryErr == nil {
-		md, ok := primaryDesc.(protoreflect.MessageDescriptor)
-		if !ok {
-			return nil, fmt.Errorf("%s is not a message type", messageType)
-		}
-		msgDesc = md
-	} else if r.fallback != nil {
-		fbDesc, fbErr := r.fallback.FindDescriptorByName(name)
-		if fbErr != nil {
-			return nil, fmt.Errorf("message type %s not found: %w", messageType, fbErr)
-		}
-		md, ok := fbDesc.(protoreflect.MessageDescriptor)
-		if !ok {
-			return nil, fmt.Errorf("%s is not a message type", messageType)
-		}
-		msgDesc = md
-	} else {
-		return nil, fmt.Errorf("message type %s not found: %w", messageType, primaryErr)
+	if descErr != nil {
+		return nil, fmt.Errorf("message type %s not found: %w", messageType, descErr)
 	}
+	md, ok := desc.(protoreflect.MessageDescriptor)
+	if !ok {
+		return nil, fmt.Errorf("%s is not a message type", messageType)
+	}
+	msgDesc := md
 
 	fileDesc := msgDesc.ParentFile()
 	if fileDesc == nil {
@@ -917,9 +822,9 @@ func (r *Resolver) CreatePatchedResolver(messageType, fieldName string) (*Resolv
 		return nil, fmt.Errorf("field %s.%s not found in descriptors", messageType, fieldName)
 	}
 
-	// Build a fresh registry from every file we know about (primary and
-	// fallback), then register the patched file. Registration is best-effort:
-	// files with unresolved dependencies are skipped rather than aborting.
+	// Build a fresh registry from every reflected file, then register the
+	// patched file. Registration is best-effort: files with unresolved
+	// dependencies are skipped rather than aborting.
 	newFiles := &protoregistry.Files{}
 	var pending []protoreflect.FileDescriptor
 	r.mu.RLock()
@@ -930,30 +835,6 @@ func (r *Resolver) CreatePatchedResolver(messageType, fieldName string) (*Resolv
 		return true
 	})
 	r.mu.RUnlock()
-	if r.fallback != nil {
-		r.fallback.Files().RangeFiles(func(fd protoreflect.FileDescriptor) bool {
-			if fd.Path() != filePath {
-				pending = append(pending, fd)
-			}
-			return true
-		})
-		// Local proto files are compiled into the ProtoDir registry rather than
-		// the fallback registry's own files, so include them too or patched
-		// multi-file packages cannot resolve their imports.
-		if pd := r.fallback.ProtoDir(); pd != nil {
-			if err := pd.Load(r.ctx); err != nil {
-				return nil, fmt.Errorf("failed to load proto directory: %w", err)
-			}
-			if reg := pd.Registry(); reg != nil {
-				reg.RangeFiles(func(fd protoreflect.FileDescriptor) bool {
-					if fd.Path() != filePath {
-						pending = append(pending, fd)
-					}
-					return true
-				})
-			}
-		}
-	}
 	registerFilesBestEffort(newFiles, pending)
 
 	patchedFD, err := protodesc.NewFile(fdProto, newFiles)
@@ -967,7 +848,6 @@ func (r *Resolver) CreatePatchedResolver(messageType, fieldName string) (*Resolv
 	// Return a new resolver with the patched files (original unchanged)
 	return &Resolver{
 		files:      newFiles,
-		fallback:   r.fallback,
 		conn:       r.conn,
 		ctx:        r.ctx,
 		inProgress: make(map[string]*symbolFetch),

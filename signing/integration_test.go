@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Cordtus/libyaci"
+	"github.com/Cordtus/libyaci/v2"
 	"github.com/btcsuite/btcd/btcutil/bech32"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )

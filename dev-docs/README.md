@@ -11,19 +11,15 @@ them.
 
 ## Architecture
 
-- `architecture/overview.md` — how reflection, type resolution, fallback, retry,
-  and threading fit together, plus compatibility and known limitations.
+- `architecture/overview.md` — how reflection, type resolution, retry,
+  endpoint health, and threading fit together, plus compatibility and known limitations.
 - `architecture/signing.md` — transaction signing/broadcasting design, key
   algorithms, dependencies, and security boundaries.
 
-## Operations
-
-- `operations/deprecated-protos.md` — runbook for supplying local `.proto`
-  files so historical/deprecated types decode, and how to troubleshoot it.
-
 ## Logs
 
-- `logs/2026-10.md` — ongoing-work log, newest entry last.
+- `logs/2026-12.md` — ongoing-work log, newest entry last.
+- `logs/2026-10.md` — earlier work log.
 
 ## Historical material
 

@@ -17,7 +17,7 @@
 //	import (
 //	    _ "github.com/Cordtus/libyaci/alpnfix" // Must be first!
 //
-//	    "github.com/Cordtus/libyaci"
+//	    "github.com/Cordtus/libyaci/v2"
 //	)
 //
 // Alternatively, set the environment variable before running your program:

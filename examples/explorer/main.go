@@ -28,7 +28,7 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/Cordtus/libyaci"
+	"github.com/Cordtus/libyaci/v2"
 )
 
 func main() {

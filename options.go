@@ -22,12 +22,9 @@ type options struct {
 	defaultTimeout         time.Duration // per-call timeout applied to every RPC
 	dialOpts               []grpc.DialOption
 	tlsConfig              *tls.Config // custom TLS config; ignored when insecure
-	fallback               *FallbackRegistry
-	useGlobalFallback      bool
-	protoDir               string // path to local proto files for fallback
-	disableALPNEnforcement bool   // disable ALPN enforcement for servers that don't support it
-	sdkVersion             string // optional configured Cosmos SDK version for diagnostics
-	minSDKVersion          string // optional configured minimum supported Cosmos SDK version
+	disableALPNEnforcement bool        // disable ALPN enforcement for servers that don't support it
+	sdkVersion             string      // optional configured Cosmos SDK version for diagnostics
+	minSDKVersion          string      // optional configured minimum supported Cosmos SDK version
 }
 
 func defaultOptions() *options {
@@ -100,53 +97,6 @@ func WithTLSConfig(cfg *tls.Config) Option {
 	}
 }
 
-// WithFallbackRegistry sets a custom fallback registry for resolving types
-// that are not available via server reflection (e.g., deprecated modules).
-func WithFallbackRegistry(fb *FallbackRegistry) Option {
-	return func(o *options) {
-		o.fallback = fb
-	}
-}
-
-// WithGlobalFallback uses the global fallback registry (shared across clients).
-// This is useful when multiple clients need to share the same fallback descriptors.
-func WithGlobalFallback() Option {
-	return func(o *options) {
-		o.useGlobalFallback = true
-	}
-}
-
-// WithProtoDir configures a directory containing .proto files to use as
-// fallback when server reflection fails to resolve a type. Proto files
-// are compiled and registered, providing definitions for deprecated types.
-//
-// The directory should contain .proto files with proper package declarations.
-// Imports are resolved relative to the directory root, and standard protobuf
-// imports (google/protobuf/*) are automatically available.
-//
-// Proto files are loaded lazily on first type resolution failure.
-//
-// Example:
-//
-//	client, err := libyaci.Dial(ctx, addr,
-//	    libyaci.WithProtoDir("/path/to/protos"),
-//	)
-//
-// When a type like "tendermint.liquidity.v1beta1.MsgSwapWithinBatch" cannot
-// be resolved via server reflection, the client will look for it in the
-// local proto files.
-//
-// Directory structure should mirror the proto package path:
-//
-//	protos/
-//	  tendermint/liquidity/v1beta1/tx.proto
-//	  cosmos/base/v1beta1/coin.proto
-func WithProtoDir(path string) Option {
-	return func(o *options) {
-		o.protoDir = path
-	}
-}
-
 // WithSDKVersion records the target chain's Cosmos SDK version for diagnostics.
 // Reflected service and method descriptors remain the source of truth for
 // method availability.
@@ -197,7 +147,7 @@ func init() {
 //
 //	import (
 //	    _ "github.com/Cordtus/libyaci/alpnfix" // Must be first!
-//	    "github.com/Cordtus/libyaci"
+//	    "github.com/Cordtus/libyaci/v2"
 //	)
 //
 // 2. Set the environment variable before running:

@@ -2,30 +2,28 @@
 
 libyaci is a dynamic gRPC client that uses server reflection to invoke methods
 without generated protobuf stubs. It targets Cosmos SDK chains but works with any
-reflection-enabled gRPC server. The design goal is that current-chain capability
-comes from reflection, while removed/historical message types come from an
-optional local proto directory.
+reflection-enabled gRPC server. All current-chain capability comes from
+reflection; unresolvable types fail with `TypeNotFoundError`.
 
 ## Components and ownership
 
 | Area | Files | Responsibility |
 |---|---|---|
 | Client / connection | `client.go` | `Dial`, invocation entry points, context lifecycle, accessors |
-| Resolver | `client.go` | Reflected descriptor cache, on-demand `Any` fetch, fallback, extensions |
+| Resolver | `client.go` | Reflected descriptor cache, on-demand `Any` fetch, extensions |
 | Reflection | `reflection.go` | Service listing, recursive descriptor fetch, registry build |
 | Capability catalog | `catalog.go` | Advertised services/methods/messages and chain metadata |
+| Endpoint health | `endpoint_health.go` | Escalating blacklists, rate-limit profiles, provider walls |
 | Dynamic messages | `method.go`, `request.go`, `response.go` | Descriptor-backed request/response builders |
 | Pagination | `pagination.go` | `Method.EachPage` over Cosmos `pagination.key`/`next_key` |
 | Streaming | `stream.go` | Server-, client-, and bidirectional-streaming invocation |
-| Fallback | `fallback.go`, `protodir.go` | Pre-registered descriptors and lazy local `.proto` compilation |
 | Cosmos helpers | `cosmos.go` | Convenience wrappers over reflected Cosmos query methods |
 | Signing | `signing/` | `SIGN_MODE_DIRECT` transaction building, signing, broadcasting |
 | ALPN workaround | `alpnfix/` | Disables grpc-go ALPN enforcement for older nodes |
 
 ## Connection and reflection flow
 
-1. `Dial` parses options and validates `WithProtoDir` eagerly (path must exist
-   and be a directory).
+1. `Dial` parses options.
 2. It creates a client-lifetime context independent of the dial context, then
    dials with `grpc.NewClient` (the connection is established lazily).
 3. `fetchDescriptorSnapshot` lists advertised services and recursively fetches
@@ -38,24 +36,38 @@ optional local proto directory.
 5. The catalog is built from the registered files but only marks services
    actually advertised by `ListServices` as callable.
 
-## Type resolution and fallback
+## Type resolution
 
 `Resolver` implements `protoregistry.MessageTypeResolver` and
 `ExtensionTypeResolver`. Resolution order for an unknown `Any` type:
 
 1. primary reflected registry (cache hit, no network);
 2. on-demand reflection fetch, coordinated by an `inProgress` singleflight map;
-3. the fallback registry (programmatically registered descriptors and/or the
-   local proto directory);
-4. `TypeNotFoundError` with a file-layout hint.
-
-`WithProtoDir` is attached to a **clone** of the fallback registry, so a
-per-client proto directory never mutates the shared `GlobalFallback()` or a
-caller-owned `FallbackRegistry`.
+3. `TypeNotFoundError` with a diagnostic hint.
 
 Extensions are not resolvable through `protoregistry.Files.FindDescriptorByName`,
 so `FindExtensionByName` / `FindExtensionByNumber` walk file and message
-extension declarations explicitly (primary registry first, then fallback).
+extension declarations explicitly.
+
+## Endpoint health
+
+`EndpointHealth` (`endpoint_health.go`) is standalone and thread-safe; wire it
+around a pool of endpoints. Semantics:
+
+- Endpoint blacklist: 30s doubling per consecutive failure, cap 480s; any
+  success resets the counter.
+- 429 / `RESOURCE_EXHAUSTED` never blacklist: the throttle structure is
+  recorded as a `RateLimitInfo` profile (headers read verbatim) and the
+  endpoint sleeps until the reported reset, capped at 60s.
+- Provider walls: endpoints of one provider across networks share a wall key
+  (last two domain labels; IPs stand alone). A wall error cools the whole
+  wall briefly (5s→40s cap); a throttle cools it min(reset, 10s). `Pick`
+  orders usable-first, so failover prefers a different provider while a wall
+  cools.
+- Health tracks transport availability only: app-level gRPC codes count as
+  success (the endpoint answered).
+
+Use `RecordHTTP`/`RecordGRPC` for outcome classification or `Record*` directly.
 
 ## Retry policy
 
@@ -86,8 +98,7 @@ version cache is a package-level map guarded by a mutex and cleared on
   `stream.go` (`ServerStream`/`ClientStream`/`BidiStream`).
 - `applyDescriptorPatches` rewrites `cosmos.base.abci.v1beta1.TxResponse.raw_log`
   from string to bytes (cosmos-sdk#22414), so JSON output for that field is
-  base64. Dynamic UTF-8 recovery patches other string fields on demand, for both
-  reflected and local-proto types.
+  base64. Dynamic UTF-8 recovery patches other string fields on demand.
 - `Dial` uses a lazy connection; `WithDialTimeout` bounds descriptor fetching,
   not the TCP dial.
 
@@ -96,4 +107,3 @@ version cache is a package-level map guarded by a mutex and cleared on
 - Human contract: [`../README.md`](../README.md)
 - Agent project map: [`../AGENTS.md`](../AGENTS.md)
 - Signing design: [`signing.md`](signing.md)
-- Fallback runbook: [`operations/deprecated-protos.md`](../operations/deprecated-protos.md)

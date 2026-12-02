@@ -6,10 +6,10 @@ A dynamic gRPC client for Go that uses server reflection to discover services, b
 
 - Capability catalog from advertised gRPC reflection services
 - Descriptor-backed request and response builders without generated stubs
+- Endpoint health tracking: escalating blacklists, rate-limit profiles, provider wall cooldowns
 - Dynamic JSON or raw protobuf invocation
 - SDK-version metadata for diagnostics; reflected capabilities decide availability
 - On-demand type resolution for `Any` fields with descriptor caching
-- Local proto directory fallback for historical/deprecated types
 - Thread-safe concurrent access
 - Raw protobuf transaction decoding (Cosmos SDK)
 - Transaction signing and broadcasting (`signing` subpackage): secp256k1/ethsecp256k1, raw key or BIP39 mnemonic, SIGN_MODE_DIRECT
@@ -18,7 +18,7 @@ A dynamic gRPC client for Go that uses server reflection to discover services, b
 ## Installation
 
 ```bash
-go get github.com/Cordtus/libyaci
+go get github.com/Cordtus/libyaci/v2
 ```
 
 ## Requirements
@@ -37,7 +37,7 @@ import (
     "fmt"
     "log"
 
-    "github.com/Cordtus/libyaci"
+    "github.com/Cordtus/libyaci/v2"
 )
 
 func main() {
@@ -93,7 +93,6 @@ client, err := libyaci.Dial(ctx, "grpc.example.com:443",
     libyaci.WithSDKVersion("0.47.0"),               // Diagnostic metadata only
     libyaci.WithDialOptions(grpc.WithPerRPCCredentials(creds)), // Custom gRPC options
     libyaci.WithTLSConfig(&tls.Config{InsecureSkipVerify: true}), // Custom CA / self-signed certs
-    libyaci.WithProtoDir("./protos"),               // Secondary fallback for deprecated types
 )
 ```
 
@@ -113,8 +112,8 @@ transport: authentication handshake failed: credentials: cannot check peer: miss
 
 ```go
 import (
-    _ "github.com/Cordtus/libyaci/alpnfix" // Must be first!
-    "github.com/Cordtus/libyaci"
+    _ "github.com/Cordtus/libyaci/v2/alpnfix" // Must be first!
+    "github.com/Cordtus/libyaci/v2"
 )
 ```
 
@@ -122,75 +121,46 @@ Or set the environment variable: `GRPC_ENFORCE_ALPN_ENABLED=false ./your-program
 
 > **Note:** This disables ALPN enforcement process-wide. If you need ALPN for some connections, use the environment variable approach selectively.
 
-## Local Proto Directory (Deprecated/Unavailable Types)
+## Endpoint Health
 
-Some Cosmos SDK modules have been deprecated and removed from chains, but their transaction data still exists in historical blocks. Server reflection cannot provide descriptors for these removed modules, causing decode failures.
-
-The `WithProtoDir()` option allows you to provide local `.proto` files that will be used as a per-client fallback when server reflection fails to resolve a historical or deprecated type. Current chain query and message support should come from reflected descriptors first.
-
-### Basic Usage
+When you talk to several endpoints of the same networks, track their
+reliability and fail over deliberately instead of retrying blindly:
 
 ```go
-client, err := libyaci.Dial(ctx, endpoint,
-    libyaci.WithProtoDir("./protos"),
-)
+health := libyaci.NewEndpointHealth()
+
+for _, endpoint := range health.Pick(endpoints) {
+    client, err := libyaci.Dial(ctx, endpoint, opts...)
+    if err != nil {
+        health.RecordError(endpoint) // blacklist grows per consecutive failure
+        continue
+    }
+    defer client.Close()
+
+    resp, callErr := client.Invoke("cosmos.bank.v1beta1.Query.Balance", req)
+    health.RecordGRPC(endpoint, callErr)
+    if callErr == nil {
+        return resp
+    }
+}
 ```
 
-When a type like `tendermint.liquidity.v1beta1.MsgSwapWithinBatch` cannot be resolved via server reflection, the client will look for it in the local proto files.
+Semantics:
 
-### Directory Structure
-
-The proto directory should mirror the package path structure:
-
-```
-protos/
-  tendermint/liquidity/v1beta1/tx.proto
-  cosmos/base/v1beta1/coin.proto
-  cosmos/staking/v1beta1/tx.proto
-```
-
-Proto files are loaded lazily on first type resolution failure. Standard protobuf imports (`google/protobuf/*`) are automatically available. The configured directory is validated when `Dial` runs, and can be retrieved with `client.ProtoDir()`.
-
-UTF-8 recovery (patching a `string` field to `bytes` when it contains binary data) works for both reflected and local-proto types, so historical transactions that decode to deprecated message types are recoverable.
-
-### Resolution Order
-
-1. Primary proto registry (from server reflection)
-2. On-demand reflection for unknown types
-3. Local proto directory (if configured)
-4. Error with hint about missing type
-
-### Common Deprecated Modules
-
-| Module | Package | Description |
-|--------|---------|-------------|
-| Liquidity (Gravity DEX) | `tendermint.liquidity.v1beta1` | AMM/DEX module removed from Cosmos Hub |
-| LSM Staking Extensions | `cosmos.staking.v1beta1` | MsgTokenizeShares, MsgRedeemTokensForShares |
-
-### Advanced: Custom Fallback Registry
-
-For programmatic proto registration:
-
-```go
-// Create a custom fallback registry
-fb := libyaci.NewFallbackRegistry()
-
-// Register your own types programmatically
-fb.RegisterFileDescriptor(myProtoDescriptor)
-
-// Use the custom registry
-client, err := libyaci.Dial(ctx, endpoint,
-    libyaci.WithFallbackRegistry(fb),
-)
-```
-
-### Fallback Options
-
-| Option | Description |
-|--------|-------------|
-| `WithProtoDir(path)` | Load local `.proto` files into this client for fallback resolution |
-| `WithGlobalFallback()` | Explicitly use the shared global fallback registry |
-| `WithFallbackRegistry(fb)` | Use a custom fallback registry |
+- **Failures** (timeouts, 5xx, `Unavailable`) blacklist with a TTL that
+  doubles per consecutive failure (30s → 480s cap). Any success resets it.
+- **Rate limits** (429 / `RESOURCE_EXHAUSTED`) are information, not failures.
+  The endpoint's throttle structure is recorded as a `RateLimitInfo`
+  profile (`Profile(endpoint)`) — limit, remaining, reset time, retry-after —
+  and the endpoint merely sleeps until the window resets (capped at 60s).
+- **Provider walls**: endpoints of one provider across networks
+  (`cosmos-grpc.polkachu.com`, `osmosis-grpc.polkachu.com`, …) are often the
+  same node behind one rate-limit counter. A wall gets a short cooldown
+  (always shorter than the endpoint blacklist), so `Pick` prefers a
+  different provider while the wall cools.
+- `RecordHTTP(status, headers)` and `RecordGRPC(err)` classify outcomes;
+  health tracks transport availability only — a node that answers with a
+  chain-level rejection ("insufficient funds") counts as working.
 
 ## Transaction Signing & Broadcasting
 
@@ -200,8 +170,8 @@ The `signing` subpackage builds, signs (`SIGN_MODE_DIRECT`), and broadcasts Cosm
 import (
     "context"
 
-    "github.com/Cordtus/libyaci"
-    "github.com/Cordtus/libyaci/signing"
+    "github.com/Cordtus/libyaci/v2"
+    "github.com/Cordtus/libyaci/v2/signing"
 )
 
 ctx := context.Background()
@@ -284,7 +254,7 @@ Notes:
 - `KeyAlgorithm` is `signing.Secp256k1` (standard Cosmos) or `signing.EthSecp256k1` (Ethermint/Injective/Sei). ethsecp256k1 chains use different public-key type URLs, so call `signing.ResolvePubKeyTypeURL(client.Resolver(), algo)` and pass the result to `signing.WithPubKeyTypeURL`.
 - The bech32 prefix must match the chain's configured prefix (`cosmos`, `osmo`, `testcore`, `sei`, `inj`, …). `client.GetBech32Prefix()` discovers it when the chain advertises `cosmos.auth.v1beta1.Query.Bech32Prefix`; otherwise supply it.
 - Signatures are deterministic (RFC 6979) 64-byte `r||s` over `SHA-256(signDoc)`, as required by `SIGN_MODE_DIRECT`.
-- Message payloads are protobuf-JSON objects with an `@type`; any type reachable by reflection or `WithProtoDir` can be signed.
+- Message payloads are protobuf-JSON objects with an `@type`; any type reachable by reflection can be signed.
 - **Security:** private keys and mnemonics are handled in-process. Never log secrets; prefer an external signer in production (implement the `Signer` interface — hardware, KMS, or remote signers plug in without changes).
 - **Test identity:** `signing.TestMnemonic` (`about ×11 + abuse`) and `signing.NewTestSigner(algo)` provide a canonical, publicly known key for tests, simulation, and fee estimation. It controls no funds and must never hold real assets. At `m/44'/118'/0'/0/0` it derives public key `022fb1…aa5b19`, Ethereum address `0x497c…79bd`, `cosmos1wcf9…taz44` (secp256k1), and `genesis1f97…wkqm` (ethsecp256k1).
 - Not yet implemented: `SIGN_MODE_AMINO_JSON`, legacy multisig, and automatic gas-price discovery.
@@ -334,7 +304,6 @@ Legacy JSON helpers remain available:
 | `ExtractField(method string, request []byte, field string) (any, error)` | Call method and extract specific field |
 | `DecodeTxBytes(txBytes []byte) ([]byte, error)` | Decode raw protobuf transaction bytes to JSON |
 | `Resolver() *Resolver` | Get underlying type resolver |
-| `ProtoDir() *ProtoDir` | Get the configured local proto directory (nil if none) |
 | `SkippedFiles() []string` | Reflected files skipped during Dial because they could not be registered |
 | `Conn() *grpc.ClientConn` | Get underlying gRPC connection |
 | `Close() error` | Close client connection |
@@ -729,7 +698,7 @@ go build -o grpc-cli ./examples/cli
 ./grpc-cli -addr localhost:9090 -insecure -list
 ./grpc-cli -addr localhost:9090 -insecure -list -json
 ./grpc-cli -addr localhost:9090 -insecure -method "cosmos.bank.v1beta1.Query.TotalSupply" -request "{}"
-./grpc-cli -addr localhost:9090 -insecure -protodir ./protos -method "cosmos.tx.v1beta1.Service.GetTx" -request '{"hash":"..."}'
+./grpc-cli -addr localhost:9090 -insecure -method "cosmos.tx.v1beta1.Service.GetTx" -request '{"hash":"..."}'
 ```
 
 ## License

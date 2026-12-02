@@ -13,7 +13,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/Cordtus/libyaci"
+	"github.com/Cordtus/libyaci/v2"
 )
 
 func main() {
@@ -23,7 +23,6 @@ func main() {
 	jsonOut := flag.Bool("json", false, "emit machine-readable JSON for -list")
 	method := flag.String("method", "", "method to call (e.g., cosmos.bank.v1beta1.Query.Balance)")
 	request := flag.String("request", "", "JSON request body")
-	protoDir := flag.String("protodir", "", "directory of .proto files used as fallback for deprecated types")
 	flag.Parse()
 
 	ctx := context.Background()
@@ -33,10 +32,6 @@ func main() {
 	if *insecure {
 		opts = append(opts, libyaci.WithInsecure())
 	}
-	if *protoDir != "" {
-		opts = append(opts, libyaci.WithProtoDir(*protoDir))
-	}
-
 	// Connect and fetch all proto descriptors
 	fmt.Fprintf(os.Stderr, "Connecting to %s...\n", *addr)
 	client, err := libyaci.Dial(ctx, *addr, opts...)

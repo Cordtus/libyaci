@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"net"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -129,49 +127,6 @@ func TestResolverFindExtension(t *testing.T) {
 	}
 }
 
-func TestCreatePatchedResolverUsesFallback(t *testing.T) {
-	fb := NewFallbackRegistry()
-	fdProto := &descriptorpb.FileDescriptorProto{
-		Name:    proto.String("deprecated/msg.proto"),
-		Package: proto.String("deprecated.v1"),
-		Syntax:  proto.String("proto3"),
-		MessageType: []*descriptorpb.DescriptorProto{
-			{
-				Name: proto.String("Historical"),
-				Field: []*descriptorpb.FieldDescriptorProto{
-					{
-						Name:   proto.String("blob"),
-						Number: proto.Int32(1),
-						Type:   descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
-						Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
-					},
-				},
-			},
-		},
-	}
-	if err := fb.RegisterFileDescriptor(fdProto); err != nil {
-		t.Fatalf("RegisterFileDescriptor failed: %v", err)
-	}
-
-	resolver := &Resolver{files: &protoregistry.Files{}, fallback: fb}
-	patched, err := resolver.CreatePatchedResolver("deprecated.v1.Historical", "blob")
-	if err != nil {
-		t.Fatalf("CreatePatchedResolver failed: %v", err)
-	}
-
-	desc, err := patched.Files().FindDescriptorByName("deprecated.v1.Historical")
-	if err != nil {
-		t.Fatalf("patched descriptor not found: %v", err)
-	}
-	md, ok := desc.(protoreflect.MessageDescriptor)
-	if !ok {
-		t.Fatal("patched descriptor is not a message")
-	}
-	if got := md.Fields().ByName("blob").Kind(); got != protoreflect.BytesKind {
-		t.Fatalf("patched field kind = %s, want bytes", got)
-	}
-}
-
 func TestCreatePatchedResolverPrimary(t *testing.T) {
 	files, err := buildFileDescriptorSet([]*descriptorpb.FileDescriptorProto{
 		{
@@ -268,36 +223,6 @@ func TestDialAgainstMockServer(t *testing.T) {
 	if len(client.SkippedFiles()) != 0 {
 		t.Fatalf("SkippedFiles = %#v, want none", client.SkippedFiles())
 	}
-	if client.ProtoDir() != nil {
-		t.Fatal("ProtoDir should be nil when not configured")
-	}
-}
-
-func TestDialWithProtoDirClonesFallback(t *testing.T) {
-	dir := t.TempDir()
-	fb := NewFallbackRegistry()
-
-	client := dialMock(t, WithFallbackRegistry(fb), WithProtoDir(dir))
-
-	if fb.ProtoDir() != nil {
-		t.Fatal("caller-owned fallback registry must not be mutated")
-	}
-	if client.ProtoDir() == nil {
-		t.Fatal("client should have a proto directory")
-	}
-	if client.ProtoDir().Path() != dir {
-		t.Fatalf("ProtoDir path = %q, want %q", client.ProtoDir().Path(), dir)
-	}
-}
-
-func TestDialValidatesProtoDir(t *testing.T) {
-	_, err := Dial(context.Background(), "passthrough://bufnet",
-		WithInsecure(),
-		WithProtoDir(filepath.Join(t.TempDir(), "does-not-exist")),
-	)
-	if err == nil {
-		t.Fatal("Dial should fail for a nonexistent proto directory")
-	}
 }
 
 func TestStreamingMethodReturnsClearError(t *testing.T) {
@@ -339,43 +264,6 @@ func TestStreamingMethodReturnsClearError(t *testing.T) {
 	}
 }
 
-func TestCreatePatchedResolverWithProtoDirDependencies(t *testing.T) {
-	dir := t.TempDir()
-	writeProto(t, dir, "b.proto", `syntax = "proto3";
-package dep.b;
-message Inner { string id = 1; }
-`)
-	writeProto(t, dir, "a.proto", `syntax = "proto3";
-package dep.a;
-import "b.proto";
-message Historical {
-  string blob = 1;
-  dep.b.Inner inner = 2;
-}
-`)
-
-	fb := NewFallbackRegistry()
-	fb.SetProtoDir(NewProtoDir(dir))
-	resolver := &Resolver{files: &protoregistry.Files{}, fallback: fb, ctx: context.Background()}
-
-	patched, err := resolver.CreatePatchedResolver("dep.a.Historical", "blob")
-	if err != nil {
-		t.Fatalf("CreatePatchedResolver with ProtoDir failed: %v", err)
-	}
-	desc, err := patched.Files().FindDescriptorByName("dep.a.Historical")
-	if err != nil {
-		t.Fatalf("patched descriptor not found: %v", err)
-	}
-	md := desc.(protoreflect.MessageDescriptor)
-	if got := md.Fields().ByName("blob").Kind(); got != protoreflect.BytesKind {
-		t.Fatalf("patched field kind = %s, want bytes", got)
-	}
-	// The imported dependency must have resolved too.
-	if md.Fields().ByName("inner").Message().FullName() != "dep.b.Inner" {
-		t.Fatal("imported dependency was not preserved in the patched registry")
-	}
-}
-
 func dialMock(t *testing.T, extra ...Option) *Client {
 	t.Helper()
 	mock := newMockServer()
@@ -395,17 +283,6 @@ func dialMock(t *testing.T, extra ...Option) *Client {
 	}
 	t.Cleanup(func() { client.Close() })
 	return client
-}
-
-func writeProto(t *testing.T, dir, name, content string) {
-	t.Helper()
-	path := filepath.Join(dir, name)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatalf("MkdirAll failed: %v", err)
-	}
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		t.Fatalf("WriteFile failed: %v", err)
-	}
 }
 
 func TestDecodeTxBytes(t *testing.T) {

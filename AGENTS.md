@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-`libyaci` is a Go module for dynamic gRPC queries against reflection-enabled Cosmos SDK chains. Core package files live at the repository root: `client.go` handles dialing and invocation, `reflection.go` fetches descriptors, `catalog.go` indexes reflected capabilities, `method.go`, `request.go`, and `response.go` expose descriptor-backed calls, `fallback.go` and `protodir.go` provide secondary proto fallback support, and `cosmos.go` contains Cosmos convenience methods. The `signing/` subpackage adds transaction signing and broadcasting. The `alpnfix/` subpackage contains the grpc-go ALPN workaround. Root-level `*_test.go` files hold package tests and `mock_test.go` provides the bufconn reflection test server. Runnable samples are under `examples/`, including `examples/cli` and `examples/explorer`.
+`libyaci` is a Go module for dynamic gRPC queries against reflection-enabled Cosmos SDK chains. Core package files live at the repository root: `client.go` handles dialing and invocation, `reflection.go` fetches descriptors, `catalog.go` indexes reflected capabilities, `method.go`, `request.go`, and `response.go` expose descriptor-backed calls, and `cosmos.go` contains Cosmos convenience methods. The `signing/` subpackage adds transaction signing and broadcasting. The `alpnfix/` subpackage contains the grpc-go ALPN workaround. Root-level `*_test.go` files hold package tests and `mock_test.go` provides the bufconn reflection test server. Runnable samples are under `examples/`, including `examples/cli` and `examples/explorer`.
 
 ## Documentation
 
@@ -25,7 +25,7 @@ Use Go 1.24 or newer. Run `go mod tidy` after dependency changes and confirm `go
 
 ## Coding Style & Naming Conventions
 
-Format Go code with `gofmt`; keep imports grouped by the standard formatter. Prefer small functions, package-private helpers for internal behavior, and exported identifiers only for public API. Public functions, options, and response types should keep the existing concise Go naming style, such as `Dial`, `InvokeRaw`, `WithProtoDir`, and `BlockResponse`. Include comments for exported symbols and for non-obvious descriptor or protobuf recovery logic.
+Format Go code with `gofmt`; keep imports grouped by the standard formatter. Prefer small functions, package-private helpers for internal behavior, and exported identifiers only for public API. Public functions, options, and response types should keep the existing concise Go naming style, such as `Dial`, `InvokeRaw`, and `BlockResponse`. Include comments for exported symbols and for non-obvious descriptor or protobuf recovery logic.
 
 ## Testing Guidelines
 
@@ -39,33 +39,23 @@ LIBYACI_TEST_ENDPOINT=cosmos-grpc.publicnode.com:443 go test -v ./...
 
 Core components:
 
-- **Client** (`client.go`): entry point. `Dial` connects, fetches descriptors via reflection, and builds the registry. Exposes `Invoke*`, `InvokeRaw`, `Method`, `NewMessage`, and accessors (`Catalog`, `Resolver`, `ProtoDir`, `SkippedFiles`). `Dial` uses `grpc.NewClient` (lazy connection); `WithDialTimeout` bounds descriptor fetching, not the TCP dial.
-- **Resolver** (`client.go`): thread-safe type resolution implementing `protoregistry.MessageTypeResolver` and `ExtensionTypeResolver`. Caches reflected descriptors, fetches missing `Any` types on demand (coordinated by an `inProgress` singleflight map), and falls back to local protos. `FindExtensionByName`/`FindExtensionByNumber` walk extension declarations explicitly because `protoregistry.Files` does not resolve them.
+- **Client** (`client.go`): entry point. `Dial` connects, fetches descriptors via reflection, and builds the registry. Exposes `Invoke*`, `InvokeRaw`, `Method`, `NewMessage`, and accessors (`Catalog`, `Resolver`, `SkippedFiles`). `Dial` uses `grpc.NewClient` (lazy connection); `WithDialTimeout` bounds descriptor fetching, not the TCP dial.
+- **Resolver** (`client.go`): thread-safe type resolution implementing `protoregistry.MessageTypeResolver` and `ExtensionTypeResolver`. Caches reflected descriptors and fetches missing `Any` types on demand (coordinated by an `inProgress` singleflight map). `FindExtensionByName`/`FindExtensionByNumber` walk extension declarations explicitly because `protoregistry.Files` does not resolve them.
 - **Reflection** (`reflection.go`): `fetchDescriptorSnapshot` lists services and recursively fetches file descriptors; `buildFileDescriptorSetReport` topologically sorts them and registers best-effort, returning the names of files that could not be registered (surfaced via `Client.SkippedFiles()`). `applyDescriptorPatches` rewrites `cosmos.base.abci.v1beta1.TxResponse.raw_log` from string to bytes (see cosmos-sdk#22414), so JSON output for that field is base64.
 - **Catalog** (`catalog.go`): immutable snapshot of advertised services, methods, and messages, plus `ChainInfo`. Only services returned by reflection's `ListServices` are callable; dependency-only services are excluded.
 - **Method/Request/Response** (`method.go`, `request.go`, `response.go`): descriptor-backed dynamic request/response builders. `Request.Set`/`SetPath`/`SetMap` accept Go values and resolve proto or JSON field names.
 - **Pagination** (`pagination.go`): `Method.EachPage` follows `pagination.key`/`next_key` for standard Cosmos queries and aborts if the server repeats a key.
 - **Streaming** (`stream.go`): server-, client-, and bidirectional-streaming RPCs via `Method.ServerStream`/`ClientStream`/`BidiStream` and `Client` equivalents.
-- **Fallback** (`fallback.go`, `protodir.go`): `FallbackRegistry` plus `ProtoDir`, which compiles local `.proto` files with `protocompile` on first miss. A configured `WithProtoDir` is attached to a clone so it never mutates the shared/global registry.
+- **Endpoint health** (`endpoint_health.go`): `EndpointHealth` — escalating endpoint blacklists, rate-limit profiles (`RateLimitInfo`), and provider wall cooldowns; `RecordHTTP`/`RecordGRPC` classify outcomes, `Pick` orders failover.
 - **Cosmos** (`cosmos.go`): convenience helpers over reflected Cosmos SDK query methods.
 - **Signing** (`signing/`): `Signer` interface plus an in-process secp256k1/ethsecp256k1 signer (raw key or BIP39 mnemonic). `BuildAndSign` assembles `SIGN_MODE_DIRECT` transactions using reflection-resolved tx scaffolding, then `Broadcast`/`Simulate` submit them. See [`dev-docs/architecture/signing.md`](dev-docs/architecture/signing.md).
-- **ALPN fix** (`alpnfix/`): import `_ "github.com/Cordtus/libyaci/alpnfix"` before gRPC imports to disable ALPN enforcement.
+- **ALPN fix** (`alpnfix/`): import `_ "github.com/Cordtus/libyaci/v2/alpnfix"` before gRPC imports to disable ALPN enforcement.
 
-Data flow: `Dial` → reflection snapshot → `buildFileDescriptorSetReport` → dynamic request → gRPC invoke → protojson marshal; unknown `Any` types are fetched on demand; deprecated types resolve through `WithProtoDir`.
+Data flow: `Dial` → reflection snapshot → `buildFileDescriptorSetReport` → dynamic request → gRPC invoke → protojson marshal; unknown `Any` types are fetched on demand.
 
 Method names use `package.Service.Method`, e.g. `cosmos.bank.v1beta1.Query.Balance`.
 
-Key patterns: dynamicpb for runtime messages; conditional retry (only `Unavailable`, `DeadlineExceeded`, `ResourceExhausted`, `Aborted`); per-call timeout via `WithDefaultTimeout`/`InvokeWithTimeout`; unary and streaming RPCs (server/client/bidi via `stream.go`). Core dependencies are intentionally minimal: `google.golang.org/grpc`, `google.golang.org/protobuf`, `github.com/bufbuild/protocompile`; the optional `signing/` subpackage adds `btcec/v2`, `btcutil/bech32`, `cosmos/go-bip39`, and `golang.org/x/crypto`. No Cosmos SDK dependency in either case.
-
-## Local Proto Fallback
-
-Server reflection only exposes what the node currently serves. Historical transactions may reference message types from removed modules (for example `tendermint.liquidity.v1beta1`), so decoding them requires local definitions:
-
-```go
-client, err := libyaci.Dial(ctx, addr, libyaci.WithProtoDir("./protos"))
-```
-
-Proto files mirror their package path (for example `protos/tendermint/liquidity/v1beta1/tx.proto`). Imports within the directory and `google/protobuf/*` are resolved automatically. The directory is validated eagerly by `Dial`; compilation stays lazy. Resolution order: primary reflected registry → on-demand reflection → local proto directory → `TypeNotFoundError` with a file-layout hint. UTF-8 recovery also works for local-proto types.
+Key patterns: dynamicpb for runtime messages; conditional retry (only `Unavailable`, `DeadlineExceeded`, `ResourceExhausted`, `Aborted`); per-call timeout via `WithDefaultTimeout`/`InvokeWithTimeout`; unary and streaming RPCs (server/client/bidi via `stream.go`). Core dependencies are intentionally minimal: `google.golang.org/grpc` and `google.golang.org/protobuf`; the optional `signing/` subpackage adds `btcec/v2`, `btcutil/bech32`, `cosmos/go-bip39`, and `golang.org/x/crypto`. No Cosmos SDK dependency in either case.
 
 ## Repository Analysis Docs
 
