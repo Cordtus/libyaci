@@ -54,8 +54,9 @@ extension declarations explicitly.
 `EndpointHealth` (`endpoint_health.go`) is standalone and thread-safe; wire it
 around a pool of endpoints. Semantics:
 
-- Endpoint blacklist: 30s doubling per consecutive failure, cap 480s; any
-  success resets the counter.
+- Endpoint blacklist: 30s doubling per consecutive failure with no early
+  cap — hours, days, up to a week (`maxBlacklist`); any success resets the
+  counter.
 - 429 / `RESOURCE_EXHAUSTED` never blacklist: the throttle structure is
   recorded as a `RateLimitInfo` profile (headers read verbatim) and the
   endpoint sleeps until the reported reset, capped at 60s.

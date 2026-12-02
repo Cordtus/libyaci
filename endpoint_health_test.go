@@ -168,3 +168,23 @@ func TestEndpointHealthWallKey(t *testing.T) {
 		}
 	}
 }
+
+func TestEndpointHealthBlacklistKeepsEscalating(t *testing.T) {
+	if got := blacklistTTL(1); got != 30*time.Second {
+		t.Fatalf("blacklistTTL(1) = %v, want 30s", got)
+	}
+	if got := blacklistTTL(5); got != 480*time.Second {
+		t.Fatalf("blacklistTTL(5) = %v, want 480s", got)
+	}
+	// 15 consecutive failures ≈ 5.7 days, past the old 480s cap.
+	if got := blacklistTTL(15); got != 136*time.Hour+32*time.Minute {
+		t.Fatalf("blacklistTTL(15) = %v, want ~5.7d", got)
+	}
+	// Escalation bottoms out at a week, never more.
+	if got := blacklistTTL(50); got != maxBlacklist {
+		t.Fatalf("blacklistTTL(50) = %v, want one week", got)
+	}
+	if got := blacklistTTL(1000); got != maxBlacklist {
+		t.Fatalf("blacklistTTL(1000) = %v, want one week", got)
+	}
+}

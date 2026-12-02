@@ -148,7 +148,7 @@ for _, endpoint := range health.Pick(endpoints) {
 Semantics:
 
 - **Failures** (timeouts, 5xx, `Unavailable`) blacklist with a TTL that
-  doubles per consecutive failure (30s → 480s cap). Any success resets it.
+  doubles per consecutive failure — hours, days, up to a week for endpoints that keep failing. Any success resets it.
 - **Rate limits** (429 / `RESOURCE_EXHAUSTED`) are information, not failures.
   The endpoint's throttle structure is recorded as a `RateLimitInfo`
   profile (`Profile(endpoint)`) — limit, remaining, reset time, retry-after —

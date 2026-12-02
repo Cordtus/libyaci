@@ -81,18 +81,23 @@ func NewEndpointHealth() *EndpointHealth {
 	}
 }
 
-// blacklistTTL doubles per consecutive failure: 30s, 60s, 120s, 240s, capped
-// at 480s.
+// blacklistTTL doubles per consecutive failure: 30s, 60s, 120s, ... with no
+// upper bound on escalation except maxBlacklist: endpoints that keep
+// failing end up blacklisted for hours, days, up to a week.
 func blacklistTTL(failures int) time.Duration {
 	shift := failures - 1
-	if shift > 4 {
-		shift = 4
-	}
 	if shift < 0 {
 		shift = 0
 	}
-	return 30 * time.Second << uint(shift)
+	ttl := 30 * time.Second << uint(shift)
+	if ttl > maxBlacklist || ttl <= 0 { // <=0 also guards overflow
+		ttl = maxBlacklist
+	}
+	return ttl
 }
+
+// maxBlacklist is the ceiling for escalating blacklists: a week.
+const maxBlacklist = 7 * 24 * time.Hour
 
 // wallErrorTTL cools a provider's wall after one of its endpoints fails:
 // 5s, 10s, 20s, capped at 40s. Short by design: sibling endpoints MAY be
